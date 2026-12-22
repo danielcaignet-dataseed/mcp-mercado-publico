@@ -22,7 +22,7 @@ import duckdb
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from . import bulk
+from . import bulk, ocds
 from .api import ClienteAPI
 from .config import Config, scrub
 from .quota import Cuota
@@ -139,7 +139,7 @@ def refrescar_api(store: Store, con, log=print, tope_hits: int = 1500) -> dict:
     cfg = Config.from_env()
     cuota = Cuota(store)
     cli = ClienteAPI(cfg, cuota)
-    out = {"hits_usados_antes": cuota.usados_24h(), "errores": []}
+    out = {"hits_usados_antes": cuota.usados_24h(), "errores": [], "con_500": {}}
     try:
         d = cli.licitaciones_por_estado("activas", motivo="ingesta")
         vivo = {}
@@ -148,11 +148,13 @@ def refrescar_api(store: Store, con, log=print, tope_hits: int = 1500) -> dict:
             vivo[x.get("CodigoExterno")] = (x.get("CodigoEstado"), fc)
         out["listado"] = len(vivo)
 
-        guard = {}
+        guard, de_ocds = {}, set()
         try:
-            for k, e, f in con.execute(
-                    "SELECT codigo, estado, fecha_cierre FROM licitacion").fetchall():
+            for k, e, f, proc in con.execute(
+                    "SELECT codigo, estado, fecha_cierre, _procedencia FROM licitacion").fetchall():
                 guard[k] = (e, str(f)[:10] if f else None)
+                if proc == ocds.PROCEDENCIA:
+                    de_ocds.add(k)
         except Exception:                                     # noqa: BLE001
             pass
 
@@ -162,8 +164,9 @@ def refrescar_api(store: Store, con, log=print, tope_hits: int = 1500) -> dict:
         glos = {5: "Publicada", 6: "Cerrada", 7: "Desierta", 8: "Adjudicada",
                 15: "Revocada"}
         nuevas = [k for k in vivo if k not in guard]
+        # Lo que entró por el respaldo OCDS se vuelve a pedir: si el detalle normal responde, ese gana.
         cambiadas = [k for k in vivo
-                     if k in guard and (glos.get(vivo[k][0]), vivo[k][1]) != guard[k]]
+                     if k in guard and (k in de_ocds or (glos.get(vivo[k][0]), vivo[k][1]) != guard[k])]
         pedir = nuevas + cambiadas
         out.update({"nuevas": len(nuevas), "cambiadas": len(cambiadas),
                     "sin_cambio": len(vivo) - len(pedir)})
@@ -187,6 +190,8 @@ def refrescar_api(store: Store, con, log=print, tope_hits: int = 1500) -> dict:
                 # esto no llegaba a OMISIONES. Ahora si.
                 out["errores"].append("%s: %s" % (cod, scrub(exc))[:200])
                 log("  %s: %s" % (cod, scrub(exc))[:160])
+                if "HTTP 500" in str(exc):
+                    out["con_500"][cod] = vivo[cod][1]
             if i % 200 == 0:
                 log("  api %d/%d filas=%d cuota_restante=%d"
                     % (i, len(pedir), filas, cuota.disponibles("ingesta")))
@@ -226,7 +231,7 @@ def refrescar_estados_rancios(store: Store, con, log=print,
 
     cfg = Config.from_env()
     cuota = Cuota(store)
-    out = {"errores": [], "candidatas": 0, "pedidas": 0, "filas_escritas": 0}
+    out = {"errores": [], "candidatas": 0, "pedidas": 0, "filas_escritas": 0, "con_500": {}}
     try:
         rancias = [r[0] for r in con.execute(
             "SELECT codigo FROM licitacion "
@@ -262,6 +267,8 @@ def refrescar_estados_rancios(store: Store, con, log=print,
                     out["filas_escritas"] += _upsert_licitacion(store, lic)
             except Exception as exc:                      # noqa: BLE001
                 out["errores"].append("%s: %s" % (cod, scrub(exc))[:200])
+                if "HTTP 500" in str(exc):
+                    out["con_500"][cod] = None
             if i % 200 == 0:
                 log("  rancias %d/%d cuota_restante=%d"
                     % (i, len(pedir), cuota.disponibles("ingesta")))
@@ -269,9 +276,29 @@ def refrescar_estados_rancios(store: Store, con, log=print,
         cli.close()
 
     log("estados rancios: %s"
-        % {k: v for k, v in out.items() if k != "errores"})
+        % {k: v for k, v in out.items() if k not in ("errores", "con_500")})
     if out["errores"]:
         log("estados rancios: %d error(es), van a OMISIONES" % len(out["errores"]))
+    return out
+
+
+def respaldar_con_ocds(store: Store, informe: dict, log=print) -> dict:
+    """Las que dieron HTTP 500 se buscan en OCDS; las cubiertas salen de los errores (y de OMISIONES)."""
+    pasos = [informe.get(k) or {} for k in ("estados_rancios", "api")]
+    pendientes = {}
+    for paso in pasos:                       # "api" al final: su cierre del listado gana
+        pendientes.update(paso.pop("con_500", {}))
+    try:
+        out = ocds.respaldar(store, pendientes, log=log)
+    except Exception as exc:                              # noqa: BLE001
+        log("respaldo ocds: fallo, se publica sin el: %s" % scrub(exc)[:200])
+        return {"error": scrub(exc)[:200]}
+    cubiertas = out.pop("cubiertas")
+    for paso in pasos:
+        if "errores" in paso:
+            paso["errores"] = [e for e in paso["errores"] if e.split(":", 1)[0] not in cubiertas]
+    out["cubiertas"] = len(cubiertas)
+    log("respaldo ocds: %s" % out)
     return out
 
 
@@ -541,12 +568,13 @@ def sincronizar(meses_bulk: int = 2, meses_retencion: int = MESES_RETENCION,
         log("conversion a CLP: %s" % informe["clp"])
         if con_api:
             informe["api"] = refrescar_api(store, con, log=log)
-            log("api incremental: %s" % informe["api"])
+            log("api incremental: %s" % {k: v for k, v in informe["api"].items() if k != "con_500"})
             # Despues del incremental, y no antes: el incremental ya puede
             # haber corregido varias, asi que la lista de rancias sale mas
             # corta y se gastan menos hits.
             informe["estados_rancios"] = refrescar_estados_rancios(
                 store, con, log=log)
+            informe["ocds"] = respaldar_con_ocds(store, informe, log=log)
         informe["retencion"] = aplicar_retencion(con, meses_retencion, log=log)
         informe["clp_pendientes"] = bulk.convertir_a_clp(con)
     finally:
