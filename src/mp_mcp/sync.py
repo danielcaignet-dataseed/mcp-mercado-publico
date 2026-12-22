@@ -338,7 +338,10 @@ def compactar(db_path: Path, log=print) -> dict:
         if f.exists():
             f.unlink()
     antes = _tam(db_path)
-    con = duckdb.connect()
+    # Memoria acotada: el COPY comparte contenedor (2 GiB) con el servidor MCP, y por omision DuckDB toma el 80 %
+    # y el kernel lo mata. Lo que no cabe va a disco. [MEDIDO 2026-12-22] el parche con este tope completa el COPY.
+    con = duckdb.connect(config={"memory_limit": "1000MB", "threads": 2, "preserve_insertion_order": False,
+                                 "temp_directory": str(nuevo) + ".tmp"})
     try:
         con.execute("ATTACH '%s' AS origen (READ_ONLY)" % db_path)
         con.execute("ATTACH '%s' AS destino" % nuevo)
