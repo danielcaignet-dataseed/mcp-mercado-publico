@@ -1,0 +1,116 @@
+"""Respaldo OCDS para las licitaciones cuyo detalle normal responde HTTP 500.
+
+Sin ticket ni cuota. Lo que OCDS no trae queda NULL: no se infiere.
+
+[MEDIDO 2026-12-22, 30 licitaciones en ambas fuentes] Iguales 30/30: nombre, descripción, estado, región,
+publicación, tipo, número de ítems y cantidades; monto: falta en OCDS sólo cuando tampoco lo da la API.
+No trae comuna ni código de organismo (el suyo es el de la unidad). El cierre es el ORIGINAL: difirió en 7/30
+por aplazamientos, y el listado normal de activas coincidió 30/30; por eso manda el del listado.
+"""
+
+from __future__ import annotations
+
+import time
+
+import httpx
+
+URL = "https://api.mercadopublico.cl/APISOCDS/OCDS/record/"
+PROCEDENCIA = "ocds-record"
+TOPE_PEDIDOS = 300          # por corrida
+TOPE_SEGUNDOS = 240         # por corrida
+TOPE_FALLOS_SEGUIDOS = 5    # OCDS caído: se deja de insistir
+
+
+def _a_detalle(cr: dict, cierre: str | None) -> dict:
+    """compiledRelease -> la forma del detalle de la API, para reusar su upsert."""
+    t = cr["tender"]
+    unidad = next((p for p in cr.get("parties") or [] if "procuringEntity" in (p.get("roles") or [])), {})
+    items = []
+    for n, it in enumerate(t.get("items") or [], 1):
+        categoria, sep, producto = (it.get("description") or "").rpartition(" / ")
+        rubro = str((it.get("classification") or {}).get("id") or "")
+        items.append({
+            "Correlativo": n,
+            "CodigoProducto": rubro if len(rubro) == 8 else None,   # a veces llegan 9 dígitos
+            "Categoria": categoria if sep else None,
+            "NombreProducto": producto or None,
+            "UnidadMedida": (it.get("unit") or {}).get("name"),
+            "Cantidad": it.get("quantity"),
+        })
+    modalidad = t.get("procurementMethodDetails") or ""
+    valor = t.get("value") or {}
+    return {
+        "CodigoExterno": t["id"],
+        "Nombre": t.get("title"),
+        "Descripcion": t.get("description"),
+        "Estado": (t.get("statusDetails") or "").partition("-")[2] or None,
+        "Tipo": modalidad.rsplit("(", 1)[1].rstrip(") ") if "(" in modalidad else None,
+        "Moneda": valor.get("currency"),
+        "MontoEstimado": valor.get("amount"),
+        "Comprador": {
+            "NombreOrganismo": ((cr.get("buyer") or {}).get("name") or "").split("|")[0].strip() or None,
+            "RegionUnidad": (unidad.get("address") or {}).get("region"),
+        },
+        "Fechas": {
+            "FechaPublicacion": (t.get("tenderPeriod") or {}).get("startDate"),
+            "FechaCierre": cierre or (t.get("tenderPeriod") or {}).get("endDate"),
+            "FechaAdjudicacion": (t.get("awardPeriod") or {}).get("endDate"),
+        },
+        "Items": {"Listado": items},
+    }
+
+
+def _guardar(store, det: dict) -> None:
+    from .cli import _upsert_licitacion
+
+    _upsert_licitacion(store, det)
+    for tabla, clave in (("licitacion", "codigo"), ("licitacion_item", "codigo_licitacion")):
+        store.con.execute(f"UPDATE {tabla} SET _procedencia = ? WHERE {clave} = ?",
+                          [PROCEDENCIA, det["CodigoExterno"]])
+
+
+def respaldar(store, pendientes: dict, log=print, http=None) -> dict:
+    """`pendientes`: {codigo: cierre según el listado normal, o None}.
+
+    `cubiertas` son las que no faltan en el almacén por estar en OCDS. Una fila que ya vino de la API
+    no se pisa con OCDS. Nada de aquí puede tumbar la ingesta.
+    """
+    out = {"pendientes": len(pendientes), "pedidas": 0, "escritas": 0, "cubiertas": set(), "cortado": None}
+    if not pendientes:
+        return out
+    cli = http or httpx.Client(timeout=10.0, headers={"User-Agent": "Mozilla/5.0"})
+    inicio, seguidos = time.monotonic(), 0
+    try:
+        for codigo, cierre in pendientes.items():
+            previa = store.con.execute(
+                "SELECT _procedencia, CAST(fecha_cierre AS VARCHAR) FROM licitacion WHERE codigo = ?",
+                [codigo]).fetchone()
+            if previa and previa[0] != PROCEDENCIA:
+                continue
+            if previa:
+                out["cubiertas"].add(codigo)
+            if out["pedidas"] >= TOPE_PEDIDOS or time.monotonic() - inicio > TOPE_SEGUNDOS:
+                out["cortado"] = "tope de pedidos o de tiempo"
+                break
+            if seguidos >= TOPE_FALLOS_SEGUIDOS:
+                out["cortado"] = "OCDS no responde"
+                break
+            out["pedidas"] += 1
+            try:
+                r = cli.get(URL + codigo)
+                r.raise_for_status()
+                registros = r.json().get("records") or []
+                seguidos = 0
+                cr = registros[0]["compiledRelease"] if registros else {}
+                if (cr.get("tender") or {}).get("id") != codigo:
+                    continue
+                _guardar(store, _a_detalle(cr, cierre or (previa and previa[1])))
+                out["escritas"] += 1
+                out["cubiertas"].add(codigo)
+            except Exception as exc:                          # noqa: BLE001
+                seguidos += 1
+                log("  ocds %s: %s" % (codigo, str(exc)[:120]))
+    finally:
+        if http is None:
+            cli.close()
+    return out
