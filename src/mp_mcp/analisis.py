@@ -460,9 +460,10 @@ def mp_comprador_perfil(store, organismo: str, limite: int = 15) -> dict:
                   "hubo algo." % organismo))
     codigo = r["resuelto"]["codigo"]
     nombre_real = r["resuelto"]["nombre"]
-    par = [codigo, nombre_real]
+    # Pedido por codigo es ese comprador: varias unidades comparten nombre (11 codigos del MOP, medido 2026-12-24).
+    par = [codigo, None if organismo.strip() == codigo else nombre_real]
     cols, rows = store.rows(f"""
-        SELECT oc.nombre_proveedor                             AS proveedor,
+        SELECT arg_max(oc.nombre_proveedor, oc.fecha_envio)    AS proveedor,
                count(DISTINCT oc.codigo)                       AS ordenes,
                round(sum(oc.total_clp))                        AS monto_clp,
                round(100.0 * sum(oc.total_clp)
@@ -471,13 +472,13 @@ def mp_comprador_perfil(store, organismo: str, limite: int = 15) -> dict:
         FROM orden_compra oc
         WHERE (oc.organismo_codigo = ? OR oc.organismo_nombre = ?)
           AND oc.total_clp IS NOT NULL
-        GROUP BY oc.nombre_proveedor
-        ORDER BY monto_clp DESC NULLS LAST
+        GROUP BY oc.rut_proveedor  -- el RUT identifica: hay homonimos y un RUT con varios nombres
+        ORDER BY monto_clp DESC NULLS LAST, ordenes DESC, oc.rut_proveedor
         LIMIT {n}""", par)
 
     res = store.one("""
         SELECT count(DISTINCT codigo), round(sum(total_clp)),
-               count(DISTINCT nombre_proveedor),
+               count(DISTINCT rut_proveedor) FILTER (WHERE total_clp IS NOT NULL),
                count(*) FILTER (WHERE excluida_por_fuente),
                CAST(min(fecha_envio) AS DATE), CAST(max(fecha_envio) AS DATE)
         FROM orden_compra
