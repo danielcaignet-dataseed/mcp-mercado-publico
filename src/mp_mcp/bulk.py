@@ -49,6 +49,7 @@ ENCODING, MEDIDO
 
 from __future__ import annotations
 
+import csv
 import os
 import time
 import zipfile
@@ -241,20 +242,25 @@ def _exigir_columnas(con, tabla: str, requeridas: list[str], fuente: str) -> Non
 
 
 def _leer_csv(con, csv_path: Path, tabla: str = "cruda") -> int:
-    for t in (tabla, "rechazos", "rechazos_scan"):
-        con.execute(f"DROP TABLE IF EXISTS {t}")
-    # store_rejects: `ignore_errors` bota las lineas que no puede leer sin decirlo; asi quedan contadas (_ilegibles).
+    con.execute(f"DROP TABLE IF EXISTS {tabla}")
     con.execute(
         f"""CREATE TABLE {tabla} AS SELECT * FROM read_csv(?, delim=';',
             header=true, quote='"', all_varchar=true, ignore_errors=true,
-            strict_mode=false, sample_size=-1, store_rejects=true,
-            rejects_table='rechazos', rejects_scan='rechazos_scan')""", [str(csv_path)])
+            strict_mode=false, sample_size=-1)""", [str(csv_path)])
     return con.execute(f"SELECT count(*) FROM {tabla}").fetchone()[0]
 
 
-def _ilegibles(con) -> int:
-    """Lineas del archivo que la ultima lectura no pudo leer y dejo fuera."""
-    return con.execute("SELECT count(DISTINCT line) FROM rechazos").fetchone()[0]
+def _sin_leer(csv_path: Path, filas: int) -> int | None:
+    """Cerca de cuantos registros del archivo no llegaron a la tabla: `ignore_errors` los bota sin decirlo. Se cuentan
+    aparte con `csv`, en memoria constante. No con store_rejects: [MEDIDO 2026-12-24] con un archivo del tamano de oc-da
+    y 5 % de lineas malas el proceso muere en un contenedor de 1 GB, tambien con rejects_limit. None: no se pudo."""
+    csv.field_size_limit(10_000_000)
+    try:
+        with open(csv_path, encoding="utf-8", newline="") as f:
+            registros = sum(1 for _ in csv.reader(f, delimiter=";", quotechar='"')) - 1
+    except csv.Error:
+        return None
+    return max(registros - filas, 0)
 
 
 # Con una comilla rota en la fuente las columnas salen corridas y la fila entra igual: el codigo trae un trozo de URL y
@@ -390,7 +396,7 @@ def cargar_oc(con, csv_path: Path, periodo: str) -> dict:
         raise
     con.execute("DROP TABLE cruda")
     return {"filas_csv": filas, "orden_compra": n_oc, "orden_compra_item": n_item,
-            "precios_descartados": sospechosos, "filas_ilegibles": _ilegibles(con)}
+            "precios_descartados": sospechosos, "filas_ilegibles": _sin_leer(csv_path, filas)}
 
 
 # ------------------------------------------------- licitaciones y ofertas
@@ -412,10 +418,10 @@ def cargar_lic(con, csv_path: Path, periodo: str) -> dict:
     API no puede dar: el precio al que ofertaron los que PERDIERON."""
     filas = _leer_csv(con, csv_path)
     _exigir_columnas(con, "cruda", COLS_LIC, f"lic-da {periodo}")
-    ilegibles, apartadas = _ilegibles(con), _apartar_corridas(con)
+    ilegibles, apartadas = _sin_leer(csv_path, filas), _apartar_corridas(con)
     if ilegibles or apartadas:
         print(f"lic-da {periodo}: {apartadas} filas con las columnas corridas apartadas, "
-              f"{ilegibles} lineas ilegibles fuera", flush=True)
+              f"{ilegibles} registros del archivo sin leer", flush=True)
     ts = datetime.now(timezone.utc)
     proc = f"bulk-lic:{periodo}"
 

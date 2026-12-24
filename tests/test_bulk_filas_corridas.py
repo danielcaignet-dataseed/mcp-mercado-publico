@@ -3,7 +3,9 @@
 La fila corrida copia la que hay en el almacén (2026-12-24): en la columna del código llegó el Link, en la del
 organismo llegó el Estado y en la del nombre del organismo, su código.
 """
+import contextlib
 import csv
+import io
 import sys
 import tempfile
 import unittest
@@ -47,7 +49,11 @@ class FilasCorridas(unittest.TestCase):
         self.carpeta.cleanup()
 
     def test_no_se_guarda_corrida_ni_se_pierde_en_silencio(self):
-        salida = bulk.cargar_lic(self.store.con, self.ruta, "2026-3")
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log):
+            salida = bulk.cargar_lic(self.store.con, self.ruta, "2026-3")
+        self.assertIn("lic-da 2026-3: 1 filas con las columnas corridas apartadas, 1 registros del archivo sin leer",
+                      log.getvalue())
         codigos = sorted(c for (c,) in self.store.con.execute("SELECT codigo FROM licitacion").fetchall())
         self.assertEqual(codigos, ["3413-4-LE26", "5-5-LE26"])
         self.assertEqual(self.store.con.execute(
