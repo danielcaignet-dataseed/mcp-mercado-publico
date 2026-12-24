@@ -26,7 +26,7 @@ from . import bulk, ocds
 from .api import ClienteAPI
 from .config import Config, scrub
 from .quota import Cuota
-from .store import Store
+from .store import Store, TOPE_ESCRITURA
 
 # Techo de disco. [MEDIDO 2026-08-19] un mes de ambos bulk pesa 223,8 MB tipado
 # en DuckDB, asi que 36 meses eran 7,87 GB y entraban en 10 GB.
@@ -462,7 +462,7 @@ def guarda_disco(db_path: Path, techo: int = None, log=print) -> dict:
         % (tam / 1024 ** 3, techo / 1024 ** 3))
 
     for _ in range(TOPE_VUELTAS_GUARDA):
-        con = duckdb.connect(str(db_path))
+        con = duckdb.connect(str(db_path), config=TOPE_ESCRITURA)
         try:
             periodos = _periodos_bulk(con)
             if not periodos:
