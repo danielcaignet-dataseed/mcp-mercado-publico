@@ -241,12 +241,35 @@ def _exigir_columnas(con, tabla: str, requeridas: list[str], fuente: str) -> Non
 
 
 def _leer_csv(con, csv_path: Path, tabla: str = "cruda") -> int:
-    con.execute(f"DROP TABLE IF EXISTS {tabla}")
+    for t in (tabla, "rechazos", "rechazos_scan"):
+        con.execute(f"DROP TABLE IF EXISTS {t}")
+    # store_rejects: `ignore_errors` bota las lineas que no puede leer sin decirlo; asi quedan contadas (_ilegibles).
     con.execute(
         f"""CREATE TABLE {tabla} AS SELECT * FROM read_csv(?, delim=';',
             header=true, quote='"', all_varchar=true, ignore_errors=true,
-            strict_mode=false, sample_size=-1)""", [str(csv_path)])
+            strict_mode=false, sample_size=-1, store_rejects=true,
+            rejects_table='rechazos', rejects_scan='rechazos_scan')""", [str(csv_path)])
     return con.execute(f"SELECT count(*) FROM {tabla}").fetchone()[0]
+
+
+def _ilegibles(con) -> int:
+    """Lineas del archivo que la ultima lectura no pudo leer y dejo fuera."""
+    return con.execute("SELECT count(DISTINCT line) FROM rechazos").fetchone()[0]
+
+
+# Con una comilla rota en la fuente las columnas salen corridas y la fila entra igual: el codigo trae un trozo de URL y
+# el organismo, el estado. [MEDIDO 2026-12-24] 15 licitaciones, 49 items y 54 ofertas guardadas asi.
+_CODIGO = "[0-9A-Za-z]+-[0-9A-Za-z]+-[0-9A-Za-z]+"
+
+
+def _apartar_corridas(con) -> int:
+    """Saca de `cruda` las filas cuyo codigo u organismo no pueden serlo. No se reparan: no se sabe que columna es
+    cual. Devuelve cuantas. El organismo vacio si vale: la fuente lo omite a veces."""
+    malas = ('"CodigoExterno" IS NOT NULL AND NOT (regexp_full_match("CodigoExterno", ?) '
+             "AND regexp_full_match(coalesce(\"CodigoOrganismo\", ''), '[0-9]*'))")
+    n = con.execute(f"SELECT count(*) FROM cruda WHERE {malas}", [_CODIGO]).fetchone()[0]
+    con.execute(f"DELETE FROM cruda WHERE {malas}", [_CODIGO])
+    return n
 
 
 _NUM = "TRY_CAST(replace(replace({c}, '.', ''), ',', '.') AS DOUBLE)"
@@ -367,7 +390,7 @@ def cargar_oc(con, csv_path: Path, periodo: str) -> dict:
         raise
     con.execute("DROP TABLE cruda")
     return {"filas_csv": filas, "orden_compra": n_oc, "orden_compra_item": n_item,
-            "precios_descartados": sospechosos}
+            "precios_descartados": sospechosos, "filas_ilegibles": _ilegibles(con)}
 
 
 # ------------------------------------------------- licitaciones y ofertas
@@ -389,6 +412,10 @@ def cargar_lic(con, csv_path: Path, periodo: str) -> dict:
     API no puede dar: el precio al que ofertaron los que PERDIERON."""
     filas = _leer_csv(con, csv_path)
     _exigir_columnas(con, "cruda", COLS_LIC, f"lic-da {periodo}")
+    ilegibles, apartadas = _ilegibles(con), _apartar_corridas(con)
+    if ilegibles or apartadas:
+        print(f"lic-da {periodo}: {apartadas} filas con las columnas corridas apartadas, "
+              f"{ilegibles} lineas ilegibles fuera", flush=True)
     ts = datetime.now(timezone.utc)
     proc = f"bulk-lic:{periodo}"
 
@@ -529,7 +556,8 @@ def cargar_lic(con, csv_path: Path, periodo: str) -> dict:
     con.execute("DROP TABLE cruda")
     return {"filas_csv": filas, "licitacion": n_lic, "licitacion_item": n_item,
             "oferta": n_of, "ofertas_perdedoras": perdedoras,
-            "adjudicacion_item": n_adj}
+            "adjudicacion_item": n_adj,
+            "filas_apartadas": apartadas, "filas_ilegibles": ilegibles}
 
 
 # ------------------------------------------------------------ paridades
