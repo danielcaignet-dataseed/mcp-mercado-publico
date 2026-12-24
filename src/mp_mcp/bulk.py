@@ -283,6 +283,9 @@ def _apartar_corridas(con) -> int:
 # Cada registro de lic-da empieza asi: partiendo por ahi, una comilla sin escapar no se come al registro siguiente.
 _INICIO_LIC = re.compile(r'\d+;"http://www\.mercadopublico\.cl/fichaLicitacion\.html\?idLicitacion=')
 # Una comilla cierra el campo solo antes de `;` o del fin del registro: cualquier otra es texto.
+# La misma oferta aunque el RUT venga distinto: si ya se leyo, no se agrega otra vez.
+_MISMA_OFERTA = ("CodigoExterno", "Codigoitem", "NombreProveedor", "MontoUnitarioOferta", "Cantidad Ofertada",
+                 "FechaEnvioOferta")
 _CAMPO = re.compile(r'(?:"((?s:.*?))"(?=;|\Z)|([^;]*))(;|\Z)')
 
 
@@ -298,17 +301,19 @@ def _campos(registro: str) -> list[str]:
 
 def _recuperar_lic(con, csv_path: Path) -> int:
     """Agrega a `cruda` lo que el lector boto o corrio, sin tocar lo que leyo: solo el registro que calza en columnas,
-    codigo y organismo y cuya clave no esta. Lo dudoso no se adivina. Devuelve cuantos agrego."""
+    codigo y organismo, cuya clave no esta y que no es una oferta ya leida. Lo dudoso no se adivina. Devuelve cuantos agrego."""
     clave, nuevas, registro = ("CodigoExterno", "Codigoitem", "RutProveedor"), [], []
-    ya = set(con.execute("SELECT " + ", ".join(f"coalesce(\"{c}\", '')" for c in clave) + " FROM cruda").fetchall())
+    ya, dichas = (set(con.execute("SELECT " + ", ".join(f"coalesce(\"{c}\", '')" for c in cols) + " FROM cruda")
+                      .fetchall()) for cols in (clave, _MISMA_OFERTA))
     with open(csv_path, encoding="utf-8", newline="") as f:
         cabeza = _campos(next(f))
         pos, org = [cabeza.index(c) for c in clave], cabeza.index("CodigoOrganismo")
+        igual = [cabeza.index(c) for c in _MISMA_OFERTA]
         for linea in chain(f, [None]):
             if registro and (linea is None or _INICIO_LIC.match(linea)):
                 v, registro = _campos("".join(registro)), []
                 if (len(v) == len(cabeza) and re.fullmatch(_CODIGO, v[pos[0]]) and re.fullmatch("[0-9]*", v[org])
-                        and (k := tuple(v[i] for i in pos)) not in ya):
+                        and (k := tuple(v[i] for i in pos)) not in ya and tuple(v[i] for i in igual) not in dichas):
                     ya.add(k)
                     nuevas.append([x or None for x in v])
             registro.append(linea)
