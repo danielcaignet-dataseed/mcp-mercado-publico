@@ -243,43 +243,6 @@ def _exigir_columnas(con, tabla: str, requeridas: list[str], fuente: str) -> Non
             f"Columnas presentes: {sorted(hay)[:12]}...")
 
 
-# La fuente no escapa las comillas dentro de un campo citado (`"a "b" c";`). Aqui una comilla abre solo tras `;` o al
-# empezar el registro, y cierra solo antes de `;` o del fin de linea: cualquier otra es texto y se dobla al reescribir.
-_ABRE, _CIERRA = re.compile(r'(?<![^;])"'), re.compile(r'"(?=;|\r?\n|\Z)')
-_CAMPO = re.compile(r'(?:"((?s:.*?))"(?=;|\r?\n|\Z)|([^;\r\n]*))(;|\r?\n|\Z)')
-
-
-def _reescribir(csv_path: Path) -> int:
-    """Reescribe el CSV bien citado, sin adivinar: el registro que no calza en columnas (un `";` dentro de un texto)
-    queda fuera. Devuelve cuantos. Va linea a linea, en memoria constante."""
-    bien, fuera, ancho, registro, dentro = csv_path.with_suffix(".bien"), 0, 0, [], False
-    with open(csv_path, encoding="utf-8", newline="") as f, open(bien, "w", encoding="utf-8", newline="") as g:
-        salida = csv.writer(g, delimiter=";", quoting=csv.QUOTE_ALL)
-        for linea in chain(f, [None]):
-            if linea is not None:
-                registro.append(linea)
-                i = 0
-                while m := (_CIERRA if dentro else _ABRE).search(linea, i):
-                    dentro, i = not dentro, m.end()
-                if dentro:
-                    continue
-            crudo, registro, pos, campos = "".join(registro), [], 0, []
-            if not crudo.strip():
-                continue
-            while m := _CAMPO.match(crudo, pos):
-                campos.append(m[2] if m[1] is None else m[1].replace('""', '"'))
-                pos = m.end()
-                if m[3] != ";":
-                    break
-            ancho = ancho or len(campos)
-            if len(campos) == ancho and pos == len(crudo):
-                salida.writerow(campos)
-            else:
-                fuera += 1
-    bien.replace(csv_path)
-    return fuera
-
-
 def _leer_csv(con, csv_path: Path, tabla: str = "cruda") -> int:
     con.execute(f"DROP TABLE IF EXISTS {tabla}")
     con.execute(
@@ -315,6 +278,43 @@ def _apartar_corridas(con) -> int:
     n = con.execute(f"SELECT count(*) FROM cruda WHERE {malas}", [_CODIGO]).fetchone()[0]
     con.execute(f"DELETE FROM cruda WHERE {malas}", [_CODIGO])
     return n
+
+
+# Cada registro de lic-da empieza asi: partiendo por ahi, una comilla sin escapar no se come al registro siguiente.
+_INICIO_LIC = re.compile(r'\d+;"http://www\.mercadopublico\.cl/fichaLicitacion\.html\?idLicitacion=')
+# Una comilla cierra el campo solo antes de `;` o del fin del registro: cualquier otra es texto.
+_CAMPO = re.compile(r'(?:"((?s:.*?))"(?=;|\Z)|([^;]*))(;|\Z)')
+
+
+def _campos(registro: str) -> list[str]:
+    texto, pos, campos = registro.rstrip("\r\n"), 0, []
+    while m := _CAMPO.match(texto, pos):
+        campos.append(m[2] if m[1] is None else m[1].replace('""', '"'))
+        pos = m.end()
+        if m[3] != ";":
+            return campos
+    return []
+
+
+def _recuperar_lic(con, csv_path: Path) -> int:
+    """Agrega a `cruda` lo que el lector boto o corrio, sin tocar lo que leyo: solo el registro que calza en columnas,
+    codigo y organismo y cuya clave no esta. Lo dudoso no se adivina. Devuelve cuantos agrego."""
+    clave, nuevas, registro = ("CodigoExterno", "Codigoitem", "RutProveedor"), [], []
+    ya = set(con.execute("SELECT " + ", ".join(f"coalesce(\"{c}\", '')" for c in clave) + " FROM cruda").fetchall())
+    with open(csv_path, encoding="utf-8", newline="") as f:
+        cabeza = _campos(next(f))
+        pos, org = [cabeza.index(c) for c in clave], cabeza.index("CodigoOrganismo")
+        for linea in chain(f, [None]):
+            if registro and (linea is None or _INICIO_LIC.match(linea)):
+                v, registro = _campos("".join(registro)), []
+                if (len(v) == len(cabeza) and re.fullmatch(_CODIGO, v[pos[0]]) and re.fullmatch("[0-9]*", v[org])
+                        and (k := tuple(v[i] for i in pos)) not in ya):
+                    ya.add(k)
+                    nuevas.append([x or None for x in v])
+            registro.append(linea)
+    if nuevas:
+        con.executemany(f"INSERT INTO cruda VALUES ({', '.join('?' * len(cabeza))})", nuevas)
+    return len(nuevas)
 
 
 _NUM = "TRY_CAST(replace(replace({c}, '.', ''), ',', '.') AS DOUBLE)"
@@ -353,7 +353,6 @@ COLS_OC = ["Codigo", "Nombre", "codigoEstado", "Estado", "FechaEnvio",
 
 def cargar_oc(con, csv_path: Path, periodo: str) -> dict:
     """Llena orden_compra, orden_compra_item, proveedor y organismo."""
-    fuera = _reescribir(csv_path)
     filas = _leer_csv(con, csv_path)
     _exigir_columnas(con, "cruda", COLS_OC, f"oc-da {periodo}")
     ts = datetime.now(timezone.utc)
@@ -436,7 +435,7 @@ def cargar_oc(con, csv_path: Path, periodo: str) -> dict:
         raise
     con.execute("DROP TABLE cruda")
     return {"filas_csv": filas, "orden_compra": n_oc, "orden_compra_item": n_item,
-            "precios_descartados": sospechosos, "filas_ilegibles": fuera + (_sin_leer(csv_path, filas) or 0)}
+            "precios_descartados": sospechosos, "filas_ilegibles": _sin_leer(csv_path, filas)}
 
 
 # ------------------------------------------------- licitaciones y ofertas
@@ -456,13 +455,15 @@ COLS_LIC = ["CodigoExterno", "Nombre", "CodigoEstado", "Estado", "CodigoOrganism
 def cargar_lic(con, csv_path: Path, periodo: str) -> dict:
     """Llena oferta y adjudicacion_item. Es la carga que da la capacidad que la
     API no puede dar: el precio al que ofertaron los que PERDIERON."""
-    fuera = _reescribir(csv_path)
     filas = _leer_csv(con, csv_path)
     _exigir_columnas(con, "cruda", COLS_LIC, f"lic-da {periodo}")
-    ilegibles, apartadas = fuera + (_sin_leer(csv_path, filas) or 0), _apartar_corridas(con)
+    ilegibles, apartadas = _sin_leer(csv_path, filas), _apartar_corridas(con)
     if ilegibles or apartadas:
         print(f"lic-da {periodo}: {apartadas} filas con las columnas corridas apartadas, "
               f"{ilegibles} registros del archivo sin leer", flush=True)
+    recuperadas = _recuperar_lic(con, csv_path)
+    if recuperadas:
+        print(f"lic-da {periodo}: {recuperadas} registros recuperados de los anteriores", flush=True)
     ts = datetime.now(timezone.utc)
     proc = f"bulk-lic:{periodo}"
 
@@ -604,7 +605,8 @@ def cargar_lic(con, csv_path: Path, periodo: str) -> dict:
     return {"filas_csv": filas, "licitacion": n_lic, "licitacion_item": n_item,
             "oferta": n_of, "ofertas_perdedoras": perdedoras,
             "adjudicacion_item": n_adj,
-            "filas_apartadas": apartadas, "filas_ilegibles": ilegibles}
+            "filas_apartadas": apartadas, "filas_ilegibles": ilegibles,
+            "filas_recuperadas": recuperadas}
 
 
 # ------------------------------------------------------------ paridades
