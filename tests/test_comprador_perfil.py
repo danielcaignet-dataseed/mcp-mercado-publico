@@ -49,5 +49,31 @@ class ProveedoresPorRut(unittest.TestCase):
                          [("Acme Limitada", 2, 700.0), ("JUAN PEREZ", 1, 200.0), ("JUAN PEREZ", 1, 100.0)])
 
 
+class Periodo(unittest.TestCase):
+    def almacen(self):
+        a = Almacen()
+        a.con.execute("insert into orden_compra values ('0', '7', 'MUNICIPALIDAD X', '15.555.555-5', 'ANTIGUO', 50, "
+                      "'2025-01-01', false)")
+        return a
+
+    def test_sin_periodo_suma_todo_el_almacen_como_antes(self):
+        r = analisis.mp_comprador_perfil(self.almacen(), "7")
+        self.assertEqual((r["resumen"]["ordenes"], r["resumen"]["proveedores_distintos"], r["resumen"]["desde"]),
+                         (6, 4, "2025-01-01"))
+        self.assertEqual(r["resumen"]["periodo"], {"desde": None, "hasta": None})
+
+    def test_con_periodo_solo_cuenta_lo_de_adentro_con_los_bordes(self):
+        r = analisis.mp_comprador_perfil(self.almacen(), "7", desde="2026-10-02", hasta="2026-10-03")
+        self.assertEqual((r["resumen"]["ordenes"], r["resumen"]["proveedores_distintos"]), (2, 2))
+        self.assertEqual([f["monto_clp"] for f in r["data"]], [300.0, 200.0])
+        self.assertEqual(r["resumen"]["periodo"], {"desde": "2026-10-02", "hasta": "2026-10-03"})
+
+    def test_un_periodo_sin_ordenes_lo_dice_y_una_fecha_mala_falla(self):
+        r = analisis.mp_comprador_perfil(self.almacen(), "7", desde="2027-01-01")
+        self.assertIn("no tiene ordenes entre 2027-01-01", r["nota"])
+        with self.assertRaises(ValueError):
+            analisis.mp_comprador_perfil(self.almacen(), "7", desde="ayer")
+
+
 if __name__ == "__main__":
     unittest.main()

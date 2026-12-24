@@ -19,6 +19,8 @@ El MCP no renderiza; declara como se deberia renderizar.
 
 from __future__ import annotations
 
+from datetime import date
+
 from .semantic import ENTIDADES
 
 ATRIBUCION = "Fuente: ChileCompra - Mercado Publico (https://www.mercadopublico.cl)"
@@ -444,9 +446,16 @@ def mp_huella(store, proveedor: str, limite: int = 20) -> dict:
         resumen=resumen, nota=nota)
 
 
-def mp_comprador_perfil(store, organismo: str, limite: int = 15) -> dict:
-    """Que compra un organismo, a quien y por cuanto."""
+def mp_comprador_perfil(store, organismo: str, limite: int = 15, desde=None, hasta=None) -> dict:
+    """Que compra un organismo, a quien y por cuanto. `desde` y `hasta` (AAAA-MM-DD, inclusive) acotan por fecha de
+    envio de la orden; sin ellos, todo el almacen."""
     n = max(1, min(int(limite or 15), 200))
+    cond, fechas = "", []
+    for valor, signo in ((desde, ">="), (hasta, "<=")):
+        if valor:
+            cond += f" AND CAST(fecha_envio AS DATE) {signo} ?"
+            fechas.append(date.fromisoformat(valor))  # ValueError con lo que no es una fecha
+    periodo = {"desde": desde or None, "hasta": hasta or None}
     r = resolver_organismo(store, organismo)
     if r["resuelto"] is None:
         return _envolver(
@@ -471,24 +480,25 @@ def mp_comprador_perfil(store, organismo: str, limite: int = 15) -> dict:
                CAST(max(oc.fecha_envio) AS DATE)               AS ultima_compra
         FROM orden_compra oc
         WHERE (oc.organismo_codigo = ? OR oc.organismo_nombre = ?)
-          AND oc.total_clp IS NOT NULL
+          AND oc.total_clp IS NOT NULL{cond}
         GROUP BY oc.rut_proveedor  -- el RUT identifica: hay homonimos y un RUT con varios nombres
         ORDER BY monto_clp DESC NULLS LAST, ordenes DESC, oc.rut_proveedor
-        LIMIT {n}""", par)
+        LIMIT {n}""", par + fechas)
 
-    res = store.one("""
+    res = store.one(f"""
         SELECT count(DISTINCT codigo), round(sum(total_clp)),
                count(DISTINCT rut_proveedor) FILTER (WHERE total_clp IS NOT NULL),
                count(*) FILTER (WHERE excluida_por_fuente),
                CAST(min(fecha_envio) AS DATE), CAST(max(fecha_envio) AS DATE)
         FROM orden_compra
-        WHERE organismo_codigo = ? OR organismo_nombre = ?""", par)
-    resumen = {"ordenes": res[0], "monto_total_clp": res[1],
+        WHERE (organismo_codigo = ? OR organismo_nombre = ?){cond}""", par + fechas)
+    resumen = {"periodo": periodo, "ordenes": res[0], "monto_total_clp": res[1],
                "proveedores_distintos": res[2],
                "ordenes_excluidas_por_la_fuente": res[3],
                "desde": str(res[4]) if res[4] else None,
                "hasta": str(res[5]) if res[5] else None}
     nota = None if res[0] else (
+        f"'{organismo}' no tiene ordenes entre {desde or 'el inicio'} y {hasta or 'hoy'}." if fechas else
         f"'{organismo}' no aparece como comprador en el corpus. Probá con "
         f"mp_comprador_catalogo para encontrar el nombre o el codigo exacto.")
     if r["modo"] in _MODO_NOTA and nota is None:
