@@ -477,14 +477,20 @@ def mp_huella(proveedor: str, limite: int = 20) -> str:
 
 
 @mcp.tool(annotations=_RO)
-def mp_comprador_perfil(organismo: str, limite: int = 15) -> str:
+def mp_comprador_perfil(organismo: str, limite: int = 15, desde: str | None = None,
+                        hasta: str | None = None) -> str:
     """Que compra un organismo, a quien y por cuanto.
 
     Responde "quien le vende hoy a este comprador" -- el punto de partida de
     cualquier estrategia de entrada. El monto ya excluye las ordenes que
     ChileCompra saca de sus cifras oficiales por error de monto o de moneda.
+
+    `desde` y `hasta` (AAAA-MM-DD, inclusive, por fecha de envio de la orden) acotan el
+    periodo; sin ellos suma todo el almacen. Para los ultimos 12 meses, como la ficha de
+    organismo de Publica: `hasta` = la ultima fecha con datos (`meta.as_of`) y `desde` =
+    365 dias antes. `resumen.periodo` dice lo que se pidio.
     """
-    return _run(T.mp_comprador_perfil, _store, organismo, limite)
+    return _run(T.mp_comprador_perfil, _store, organismo, limite, desde, hasta)
 
 
 @mcp.tool(annotations=_RO)
