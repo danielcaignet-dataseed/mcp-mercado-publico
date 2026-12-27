@@ -123,6 +123,16 @@ def sincronizar_bulk(con, tmp: Path, meses: list[tuple[int, int]],
 
 # ------------------------------------------------------- API incremental
 
+def medir_cobertura(store: Store, con, vivas: list[str], log=print) -> int:
+    """Cuantas de las abiertas que ChileCompra lista no quedaron guardadas. Sale del listado que ya se bajo (cero
+    llamadas mas) y queda en ingesta_log: mp-api avisa al usuario solo si aqui falta algo de verdad."""
+    faltan = con.execute("SELECT count(*) FROM (SELECT unnest(?) AS c) v WHERE c NOT IN "
+                         "(SELECT codigo FROM licitacion WHERE codigo IS NOT NULL)", [vivas]).fetchone()[0]
+    store.log_ingesta("cobertura-activas", str(len(vivas)), faltan, True)
+    log("cobertura: faltan %d de %d abiertas" % (faltan, len(vivas)))
+    return faltan
+
+
 def refrescar_api(store: Store, con, log=print, tope_hits: int = 1500) -> dict:
     """Trae de la API SOLO lo que el bulk no puede tener: el dia en curso.
 
@@ -146,7 +156,7 @@ def refrescar_api(store: Store, con, log=print, tope_hits: int = 1500) -> dict:
         for x in (d.get("Listado") or []):
             fc = str(x.get("FechaCierre") or "")[:10] or None
             vivo[x.get("CodigoExterno")] = (x.get("CodigoEstado"), fc)
-        out["listado"] = len(vivo)
+        out["listado"], out["vivas"] = len(vivo), list(vivo)
 
         guard, de_ocds = {}, set()
         try:
@@ -568,6 +578,7 @@ def sincronizar(meses_bulk: int = 2, meses_retencion: int = MESES_RETENCION,
         log("conversion a CLP: %s" % informe["clp"])
         if con_api:
             informe["api"] = refrescar_api(store, con, log=log)
+            vivas = informe["api"].pop("vivas", [])
             log("api incremental: %s" % {k: v for k, v in informe["api"].items() if k != "con_500"})
             # Despues del incremental, y no antes: el incremental ya puede
             # haber corregido varias, asi que la lista de rancias sale mas
@@ -575,6 +586,8 @@ def sincronizar(meses_bulk: int = 2, meses_retencion: int = MESES_RETENCION,
             informe["estados_rancios"] = refrescar_estados_rancios(
                 store, con, log=log)
             informe["ocds"] = respaldar_con_ocds(store, informe, log=log)
+            if vivas:  # despues del respaldo OCDS, que tambien guarda
+                informe["faltan_activas"] = medir_cobertura(store, con, vivas, log=log)
         informe["retencion"] = aplicar_retencion(con, meses_retencion, log=log)
         informe["clp_pendientes"] = bulk.convertir_a_clp(con)
     finally:
