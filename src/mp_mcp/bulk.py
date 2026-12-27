@@ -49,10 +49,13 @@ ENCODING, MEDIDO
 
 from __future__ import annotations
 
+import csv
 import os
+import re
 import time
 import zipfile
 from datetime import datetime, timezone
+from itertools import chain
 from pathlib import Path
 
 import duckdb
@@ -249,6 +252,76 @@ def _leer_csv(con, csv_path: Path, tabla: str = "cruda") -> int:
     return con.execute(f"SELECT count(*) FROM {tabla}").fetchone()[0]
 
 
+def _sin_leer(csv_path: Path, filas: int) -> int | None:
+    """Cerca de cuantos registros del archivo no llegaron a la tabla: `ignore_errors` los bota sin decirlo. Se cuentan
+    aparte con `csv`, en memoria constante. No con store_rejects: [MEDIDO 2026-12-24] con un archivo del tamano de oc-da
+    y 5 % de lineas malas el proceso muere en un contenedor de 1 GB, tambien con rejects_limit. None: no se pudo."""
+    csv.field_size_limit(10_000_000)
+    try:
+        with open(csv_path, encoding="utf-8", newline="") as f:
+            registros = sum(1 for _ in csv.reader(f, delimiter=";", quotechar='"')) - 1
+    except csv.Error:
+        return None
+    return max(registros - filas, 0)
+
+
+# Con una comilla rota en la fuente las columnas salen corridas y la fila entra igual: el codigo trae un trozo de URL y
+# el organismo, el estado. [MEDIDO 2026-12-24] 15 licitaciones, 49 items y 54 ofertas guardadas asi.
+_CODIGO = "[0-9A-Za-z]+-[0-9A-Za-z]+-[0-9A-Za-z]+"
+
+
+def _apartar_corridas(con) -> int:
+    """Saca de `cruda` las filas cuyo codigo u organismo no pueden serlo. No se reparan: no se sabe que columna es
+    cual. Devuelve cuantas. El organismo vacio si vale: la fuente lo omite a veces."""
+    malas = ('"CodigoExterno" IS NOT NULL AND NOT (regexp_full_match("CodigoExterno", ?) '
+             "AND regexp_full_match(coalesce(\"CodigoOrganismo\", ''), '[0-9]*'))")
+    n = con.execute(f"SELECT count(*) FROM cruda WHERE {malas}", [_CODIGO]).fetchone()[0]
+    con.execute(f"DELETE FROM cruda WHERE {malas}", [_CODIGO])
+    return n
+
+
+# Cada registro de lic-da empieza asi: partiendo por ahi, una comilla sin escapar no se come al registro siguiente.
+_INICIO_LIC = re.compile(r'\d+;"http://www\.mercadopublico\.cl/fichaLicitacion\.html\?idLicitacion=')
+# Una comilla cierra el campo solo antes de `;` o del fin del registro: cualquier otra es texto.
+# La misma oferta aunque el RUT venga distinto: si ya se leyo, no se agrega otra vez.
+_MISMA_OFERTA = ("CodigoExterno", "Codigoitem", "NombreProveedor", "MontoUnitarioOferta", "Cantidad Ofertada",
+                 "FechaEnvioOferta")
+_CAMPO = re.compile(r'(?:"((?s:.*?))"(?=;|\Z)|([^;]*))(;|\Z)')
+
+
+def _campos(registro: str) -> list[str]:
+    texto, pos, campos = registro.rstrip("\r\n"), 0, []
+    while m := _CAMPO.match(texto, pos):
+        campos.append(m[2] if m[1] is None else m[1].replace('""', '"'))
+        pos = m.end()
+        if m[3] != ";":
+            return campos
+    return []
+
+
+def _recuperar_lic(con, csv_path: Path) -> int:
+    """Agrega a `cruda` lo que el lector boto o corrio, sin tocar lo que leyo: solo el registro que calza en columnas,
+    codigo y organismo, cuya clave no esta y que no es una oferta ya leida. Lo dudoso no se adivina. Devuelve cuantos agrego."""
+    clave, nuevas, registro = ("CodigoExterno", "Codigoitem", "RutProveedor"), [], []
+    ya, dichas = (set(con.execute("SELECT " + ", ".join(f"coalesce(\"{c}\", '')" for c in cols) + " FROM cruda")
+                      .fetchall()) for cols in (clave, _MISMA_OFERTA))
+    with open(csv_path, encoding="utf-8", newline="") as f:
+        cabeza = _campos(next(f))
+        pos, org = [cabeza.index(c) for c in clave], cabeza.index("CodigoOrganismo")
+        igual = [cabeza.index(c) for c in _MISMA_OFERTA]
+        for linea in chain(f, [None]):
+            if registro and (linea is None or _INICIO_LIC.match(linea)):
+                v, registro = _campos("".join(registro)), []
+                if (len(v) == len(cabeza) and re.fullmatch(_CODIGO, v[pos[0]]) and re.fullmatch("[0-9]*", v[org])
+                        and (k := tuple(v[i] for i in pos)) not in ya and tuple(v[i] for i in igual) not in dichas):
+                    ya.add(k)
+                    nuevas.append([x or None for x in v])
+            registro.append(linea)
+    if nuevas:
+        con.executemany(f"INSERT INTO cruda VALUES ({', '.join('?' * len(cabeza))})", nuevas)
+    return len(nuevas)
+
+
 _NUM = "TRY_CAST(replace(replace({c}, '.', ''), ',', '.') AS DOUBLE)"
 
 
@@ -367,7 +440,7 @@ def cargar_oc(con, csv_path: Path, periodo: str) -> dict:
         raise
     con.execute("DROP TABLE cruda")
     return {"filas_csv": filas, "orden_compra": n_oc, "orden_compra_item": n_item,
-            "precios_descartados": sospechosos}
+            "precios_descartados": sospechosos, "filas_ilegibles": _sin_leer(csv_path, filas)}
 
 
 # ------------------------------------------------- licitaciones y ofertas
@@ -389,6 +462,13 @@ def cargar_lic(con, csv_path: Path, periodo: str) -> dict:
     API no puede dar: el precio al que ofertaron los que PERDIERON."""
     filas = _leer_csv(con, csv_path)
     _exigir_columnas(con, "cruda", COLS_LIC, f"lic-da {periodo}")
+    ilegibles, apartadas = _sin_leer(csv_path, filas), _apartar_corridas(con)
+    if ilegibles or apartadas:
+        print(f"lic-da {periodo}: {apartadas} filas con las columnas corridas apartadas, "
+              f"{ilegibles} registros del archivo sin leer", flush=True)
+    recuperadas = _recuperar_lic(con, csv_path)
+    if recuperadas:
+        print(f"lic-da {periodo}: {recuperadas} registros recuperados de los anteriores", flush=True)
     ts = datetime.now(timezone.utc)
     proc = f"bulk-lic:{periodo}"
 
@@ -529,7 +609,9 @@ def cargar_lic(con, csv_path: Path, periodo: str) -> dict:
     con.execute("DROP TABLE cruda")
     return {"filas_csv": filas, "licitacion": n_lic, "licitacion_item": n_item,
             "oferta": n_of, "ofertas_perdedoras": perdedoras,
-            "adjudicacion_item": n_adj}
+            "adjudicacion_item": n_adj,
+            "filas_apartadas": apartadas, "filas_ilegibles": ilegibles,
+            "filas_recuperadas": recuperadas}
 
 
 # ------------------------------------------------------------ paridades
