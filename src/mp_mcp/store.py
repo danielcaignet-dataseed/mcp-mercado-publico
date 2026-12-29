@@ -13,6 +13,11 @@ from .config import Config
 _SCHEMA = Path(__file__).resolve().parents[2] / "sql" / "schema.sql"
 
 
+# Quien escribe (carga y guarda de disco) comparte los 2 GiB del contenedor con el servidor MCP, y por omision DuckDB
+# toma el 80 %. Lo que no cabe va a disco, como en compactar().
+TOPE_ESCRITURA = {"memory_limit": "1000MB"}
+
+
 class Store:
     """Dos bases, por la restriccion de un escritor por archivo en DuckDB.
 
@@ -31,7 +36,7 @@ class Store:
             raise RuntimeError(
                 f"No existe {cfg.db_path}. El servidor MCP no crea el almacen: "
                 f"corre primero la ingesta (mp-ingest) con permiso de escritura.")
-        self.con = duckdb.connect(str(cfg.db_path), read_only=read_only)
+        self.con = duckdb.connect(str(cfg.db_path), read_only=read_only, config={} if read_only else TOPE_ESCRITURA)
         if not read_only:
             self.con.execute(_SCHEMA.read_text(encoding="utf-8"))
         self._cat = None          # conexion perezosa, ver la propiedad cat
