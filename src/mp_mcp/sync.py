@@ -123,17 +123,31 @@ def sincronizar_bulk(con, tmp: Path, meses: list[tuple[int, int]],
 
 # ------------------------------------------------------- API incremental
 
+# Por corrida: lo publicado que falta se pide de a poco, sin comerse la cuota del dia.
+TOPE_CENSO = 300
+
+
+def censar(hoy: date, log=print) -> tuple[list[str], list[str]]:
+    """(recientes, atrasados): publicados en el mes en curso (y el anterior la primera semana), y los de los meses
+    desde MP_RELLENO_DESDE ("2025-09"), vacio por defecto: el relleno hacia atras se enciende a mano."""
+    recientes = _meses(hoy, 2 if hoy.day <= 7 else 1)
+    atras, desde = [], os.environ.get("MP_RELLENO_DESDE", "")
+    if desde:
+        a, m = map(int, desde.split("-"))
+        atras = [x for x in _meses(hoy, (hoy.year - a) * 12 + hoy.month - m + 1) if x not in recientes]
+    return ocds.censo(recientes, log=log), ocds.censo(atras, log=log)
+
+
 def medir_cobertura(store: Store, con, vivas: list[str], log=print) -> int:
-    """Cuantas de las abiertas que ChileCompra lista no quedaron guardadas. Sale del listado que ya se bajo (cero
-    llamadas mas) y queda en ingesta_log: mp-api avisa al usuario solo si aqui falta algo de verdad."""
+    """Cuantas de las que ChileCompra lista (censo del mes; sin el, las abiertas) no quedaron guardadas. Queda en ingesta_log: mp-api avisa al usuario solo si aqui falta algo de verdad."""
     faltan = con.execute("SELECT count(*) FROM (SELECT unnest(?) AS c) v WHERE c NOT IN "
                          "(SELECT codigo FROM licitacion WHERE codigo IS NOT NULL)", [vivas]).fetchone()[0]
     store.log_ingesta("cobertura-activas", str(len(vivas)), faltan, True)
-    log("cobertura: faltan %d de %d abiertas" % (faltan, len(vivas)))
+    log("cobertura: faltan %d de %d listadas" % (faltan, len(vivas)))
     return faltan
 
 
-def refrescar_api(store: Store, con, log=print, tope_hits: int = 1500) -> dict:
+def refrescar_api(store: Store, con, log=print, tope_hits: int = 1500, censo: list[str] = ()) -> dict:
     """Trae de la API SOLO lo que el bulk no puede tener: el dia en curso.
 
     Incremental de verdad: compara el listado vivo contra lo guardado y pide
@@ -177,7 +191,10 @@ def refrescar_api(store: Store, con, log=print, tope_hits: int = 1500) -> dict:
         # Lo que entró por el respaldo OCDS se vuelve a pedir: si el detalle normal responde, ese gana.
         cambiadas = [k for k in vivo
                      if k in guard and (k in de_ocds or (glos.get(vivo[k][0]), vivo[k][1]) != guard[k])]
-        pedir = nuevas + cambiadas
+        # Lo publicado que ni esta guardado ni figura en "activas": las R, y las que cerraron o murieron entre corridas.
+        sin_ver = [k for k in censo if k not in guard and k not in vivo]
+        out["del_censo"] = len(sin_ver)
+        pedir = nuevas + cambiadas + sin_ver[:TOPE_CENSO]
         out.update({"nuevas": len(nuevas), "cambiadas": len(cambiadas),
                     "sin_cambio": len(vivo) - len(pedir)})
 
@@ -194,6 +211,8 @@ def refrescar_api(store: Store, con, log=print, tope_hits: int = 1500) -> dict:
                 det = cli.licitacion(cod, motivo="ingesta")
                 for lic in (det.get("Listado") or []):
                     filas += _upsert_licitacion(store, lic)
+                if not det.get("Listado"):                    # sin detalle en la API: lo intenta el respaldo OCDS
+                    out["con_500"][cod] = None
             except Exception as exc:                          # noqa: BLE001
                 # No alcanza con loguear. Un upsert que revienta deja la
                 # licitacion a medias y la corrida decia OK igual, porque
@@ -201,7 +220,7 @@ def refrescar_api(store: Store, con, log=print, tope_hits: int = 1500) -> dict:
                 out["errores"].append("%s: %s" % (cod, scrub(exc))[:200])
                 log("  %s: %s" % (cod, scrub(exc))[:160])
                 if "HTTP 500" in str(exc):
-                    out["con_500"][cod] = vivo[cod][1]
+                    out["con_500"][cod] = vivo.get(cod, (None, None))[1]
             if i % 200 == 0:
                 log("  api %d/%d filas=%d cuota_restante=%d"
                     % (i, len(pedir), filas, cuota.disponibles("ingesta")))
@@ -577,7 +596,8 @@ def sincronizar(meses_bulk: int = 2, meses_retencion: int = MESES_RETENCION,
         log("OC excluidas por la fuente: %s" % informe["excluidas"])
         log("conversion a CLP: %s" % informe["clp"])
         if con_api:
-            informe["api"] = refrescar_api(store, con, log=log)
+            recientes, atrasados = censar(date.today(), log=log)
+            informe["api"] = refrescar_api(store, con, log=log, censo=recientes + atrasados)
             vivas = informe["api"].pop("vivas", [])
             log("api incremental: %s" % {k: v for k, v in informe["api"].items() if k != "con_500"})
             # Despues del incremental, y no antes: el incremental ya puede
@@ -586,8 +606,8 @@ def sincronizar(meses_bulk: int = 2, meses_retencion: int = MESES_RETENCION,
             informe["estados_rancios"] = refrescar_estados_rancios(
                 store, con, log=log)
             informe["ocds"] = respaldar_con_ocds(store, informe, log=log)
-            if vivas:  # despues del respaldo OCDS, que tambien guarda
-                informe["faltan_activas"] = medir_cobertura(store, con, vivas, log=log)
+            if recientes or vivas:  # despues del respaldo OCDS, que tambien guarda
+                informe["faltan_listadas"] = medir_cobertura(store, con, recientes or vivas, log=log)
         informe["retencion"] = aplicar_retencion(con, meses_retencion, log=log)
         informe["clp_pendientes"] = bulk.convertir_a_clp(con)
     finally:
