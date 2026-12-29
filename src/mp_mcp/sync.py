@@ -16,6 +16,7 @@ servida. Si algo falla antes, la base vieja sigue en pie sin tocarse.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 
 import duckdb
@@ -135,7 +136,9 @@ def censar(hoy: date, log=print) -> tuple[list[str], list[str]]:
     if desde:
         a, m = map(int, desde.split("-"))
         atras = [x for x in _meses(hoy, (hoy.year - a) * 12 + hoy.month - m + 1) if x not in recientes]
-    return ocds.censo(recientes, log=log), ocds.censo(atras, log=log)
+    # "-R126" es la readjudicacion de una licitacion que ya esta ([MEDIDO 2026-12-29] 1.527 de 1.536 tienen gemela, y la
+    # fuente la rotula "Readjudicada en Id ..."): pedirla aqui la contaria dos veces.
+    return tuple([c for c in ocds.censo(x, log=log) if not re.search(r"-R[0-9]{3}$", c)] for x in (recientes, atras))
 
 
 def medir_cobertura(store: Store, con, vivas: list[str], log=print) -> int:
