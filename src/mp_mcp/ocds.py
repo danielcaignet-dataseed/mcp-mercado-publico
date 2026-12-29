@@ -21,6 +21,33 @@ TOPE_SEGUNDOS = 240         # por corrida
 TOPE_FALLOS_SEGUIDOS = 5    # OCDS caído: se deja de insistir
 
 
+CENSO = "https://api.mercadopublico.cl/APISOCDS/OCDS/listaOCDSAgnoMes/{}/{}/{}/1000"
+
+
+def censo(meses: list[tuple[int, int]], log=print, http=None) -> list[str]:
+    """Todos los codigos publicados en esos meses (R incluidas, desiertas y revocadas tambien). Publico, sin ticket
+    ni cuota. Si un mes no responde entero, se omite y se dice: la ingesta sigue."""
+    cli = http or httpx.Client(timeout=60.0, headers={"User-Agent": "Mozilla/5.0"})
+    codigos: list[str] = []
+    try:
+        for a, m in meses:
+            del_mes, desde, total = [], 0, 1
+            try:
+                while desde < total:
+                    r = cli.get(CENSO.format(a, m, desde))
+                    r.raise_for_status()
+                    cuerpo = r.json()
+                    total, desde = cuerpo["pagination"]["total"], desde + 1000
+                    del_mes += [x["ocid"].split("-", 2)[2] for x in cuerpo.get("data") or []]
+                codigos += del_mes
+            except Exception as exc:                          # noqa: BLE001
+                log("  censo %d-%02d: no se pudo leer: %s" % (a, m, str(exc)[:120]))
+    finally:
+        if http is None:
+            cli.close()
+    return codigos
+
+
 def _a_detalle(cr: dict, cierre: str | None) -> dict:
     """compiledRelease -> la forma del detalle de la API, para reusar su upsert."""
     t = cr["tender"]
