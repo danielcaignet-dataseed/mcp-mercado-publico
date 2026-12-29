@@ -463,10 +463,18 @@ def cargar_lic(con, csv_path: Path, periodo: str) -> dict:
     filas = _leer_csv(con, csv_path)
     _exigir_columnas(con, "cruda", COLS_LIC, f"lic-da {periodo}")
     ilegibles, apartadas = _sin_leer(csv_path, filas), _apartar_corridas(con)
+    # [MEDIDO 2026-12-24] lo normal es 61 de 159.452. Mucho mas es otro formato: no se borra el mes anterior por eso.
+    if apartadas > max(100, filas // 100):
+        raise ErrorBulk(f"lic-da {periodo}: {apartadas} de {filas} filas corridas; no se carga")
     if ilegibles or apartadas:
         print(f"lic-da {periodo}: {apartadas} filas con las columnas corridas apartadas, "
               f"{ilegibles} registros del archivo sin leer", flush=True)
-    recuperadas = _recuperar_lic(con, csv_path)
+    try:
+        recuperadas = _recuperar_lic(con, csv_path)
+    except Exception as exc:                                  # noqa: BLE001
+        # Recuperar es un extra: si falla, el mes se carga como antes.
+        recuperadas = 0
+        print(f"lic-da {periodo}: no se pudo recuperar lo no leido: {str(exc)[:120]}", flush=True)
     if recuperadas:
         print(f"lic-da {periodo}: {recuperadas} registros recuperados de los anteriores", flush=True)
     ts = datetime.now(timezone.utc)

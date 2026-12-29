@@ -16,6 +16,7 @@ servida. Si algo falla antes, la base vieja sigue en pie sin tocarse.
 from __future__ import annotations
 
 import os
+import random
 import re
 import shutil
 
@@ -133,7 +134,9 @@ def censar(hoy: date, log=print) -> tuple[list[str], list[str]]:
     desde MP_RELLENO_DESDE ("2025-09"), vacio por defecto: el relleno hacia atras se enciende a mano."""
     recientes = _meses(hoy, 2 if hoy.day <= 7 else 1)
     atras, desde = [], os.environ.get("MP_RELLENO_DESDE", "")
-    if desde:
+    if desde and not re.fullmatch(r"\d{4}-\d{1,2}", desde):
+        log("MP_RELLENO_DESDE=%r no es AAAA-MM: sin relleno" % desde)
+    elif desde:
         a, m = map(int, desde.split("-"))
         atras = [x for x in _meses(hoy, (hoy.year - a) * 12 + hoy.month - m + 1) if x not in recientes]
     # "-R126" es la readjudicacion de una licitacion que ya esta ([MEDIDO 2026-12-29] 1.527 de 1.536 tienen gemela, y la
@@ -194,12 +197,13 @@ def refrescar_api(store: Store, con, log=print, tope_hits: int = 1500, censo: li
         # Lo que entró por el respaldo OCDS se vuelve a pedir: si el detalle normal responde, ese gana.
         cambiadas = [k for k in vivo
                      if k in guard and (k in de_ocds or (glos.get(vivo[k][0]), vivo[k][1]) != guard[k])]
-        # Lo publicado que ni esta guardado ni figura en "activas": las R, y las que cerraron o murieron entre corridas.
+        # Lo publicado que ni esta guardado ni figura en "activas": las que cerraron o murieron entre corridas.
         sin_ver = [k for k in censo if k not in guard and k not in vivo]
         out["del_censo"] = len(sin_ver)
-        pedir = nuevas + cambiadas + sin_ver[:TOPE_CENSO]
+        # Al azar: los que nunca se pueden guardar no deben tapar a los de atras corrida tras corrida.
+        pedir = nuevas + cambiadas + random.sample(sin_ver, min(len(sin_ver), TOPE_CENSO))
         out.update({"nuevas": len(nuevas), "cambiadas": len(cambiadas),
-                    "sin_cambio": len(vivo) - len(pedir)})
+                    "sin_cambio": len(vivo) - len(nuevas) - len(cambiadas)})
 
         if len(pedir) > tope_hits:
             out["recortado_de"] = len(pedir)
@@ -215,7 +219,7 @@ def refrescar_api(store: Store, con, log=print, tope_hits: int = 1500, censo: li
                 for lic in (det.get("Listado") or []):
                     filas += _upsert_licitacion(store, lic)
                 if not det.get("Listado"):                    # sin detalle en la API: lo intenta el respaldo OCDS
-                    out["con_500"][cod] = None
+                    out["con_500"][cod] = vivo.get(cod, (None, None))[1]
             except Exception as exc:                          # noqa: BLE001
                 # No alcanza con loguear. Un upsert que revienta deja la
                 # licitacion a medias y la corrida decia OK igual, porque
@@ -609,8 +613,9 @@ def sincronizar(meses_bulk: int = 2, meses_retencion: int = MESES_RETENCION,
             informe["estados_rancios"] = refrescar_estados_rancios(
                 store, con, log=log)
             informe["ocds"] = respaldar_con_ocds(store, informe, log=log)
-            if recientes or vivas:  # despues del respaldo OCDS, que tambien guarda
-                informe["faltan_listadas"] = medir_cobertura(store, con, recientes or vivas, log=log)
+            universo = sorted({*recientes, *vivas})  # las abiertas de meses anteriores tambien cuentan
+            if universo:  # despues del respaldo OCDS, que tambien guarda
+                informe["faltan_listadas"] = medir_cobertura(store, con, universo, log=log)
         informe["retencion"] = aplicar_retencion(con, meses_retencion, log=log)
         informe["clp_pendientes"] = bulk.convertir_a_clp(con)
     finally:

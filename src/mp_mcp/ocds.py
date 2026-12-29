@@ -25,7 +25,7 @@ CENSO = "https://api.mercadopublico.cl/APISOCDS/OCDS/listaOCDSAgnoMes/{}/{}/{}/1
 
 
 def censo(meses: list[tuple[int, int]], log=print, http=None) -> list[str]:
-    """Todos los codigos publicados en esos meses (R incluidas, desiertas y revocadas tambien). Publico, sin ticket
+    """Todos los codigos publicados en esos meses (desiertas, revocadas y readjudicaciones tambien). Publico, sin ticket
     ni cuota. Si un mes no responde entero, se omite y se dice: la ingesta sigue."""
     cli = http or httpx.Client(timeout=60.0, headers={"User-Agent": "Mozilla/5.0"})
     codigos: list[str] = []

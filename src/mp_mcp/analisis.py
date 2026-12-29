@@ -481,13 +481,13 @@ def mp_comprador_perfil(store, organismo: str, limite: int = 15, desde=None, has
         FROM orden_compra oc
         WHERE (oc.organismo_codigo = ? OR oc.organismo_nombre = ?)
           AND oc.total_clp IS NOT NULL{cond}
-        GROUP BY oc.rut_proveedor  -- el RUT identifica: hay homonimos y un RUT con varios nombres
-        ORDER BY monto_clp DESC NULLS LAST, ordenes DESC, oc.rut_proveedor
+        GROUP BY coalesce(oc.rut_proveedor, oc.nombre_proveedor)  -- el RUT identifica (hay homonimos); sin RUT, el nombre
+        ORDER BY monto_clp DESC NULLS LAST, ordenes DESC, proveedor
         LIMIT {n}""", par + fechas)
 
     res = store.one(f"""
         SELECT count(DISTINCT codigo), round(sum(total_clp)),
-               count(DISTINCT rut_proveedor) FILTER (WHERE total_clp IS NOT NULL),
+               count(DISTINCT coalesce(rut_proveedor, nombre_proveedor)) FILTER (WHERE total_clp IS NOT NULL),
                count(*) FILTER (WHERE excluida_por_fuente),
                CAST(min(fecha_envio) AS DATE), CAST(max(fecha_envio) AS DATE)
         FROM orden_compra

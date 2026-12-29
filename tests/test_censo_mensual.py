@@ -75,7 +75,8 @@ class Censo(unittest.TestCase):
                 mock.patch.object(sync, "ClienteAPI", Api), \
                 mock.patch.object(sync, "Cuota", lambda s: SimpleNamespace(usados_24h=lambda: 0)), \
                 mock.patch.object(sync.Config, "from_env", lambda: None), \
-                mock.patch.object(sync, "TOPE_CENSO", 2):
+                mock.patch.object(sync, "TOPE_CENSO", 2), \
+                mock.patch.object(sync.random, "sample", lambda x, n: x[:n]):
             s = Store(SimpleNamespace(db_path=Path(carpeta) / "mp.duckdb", catalog_path=Path(carpeta) / "c.duckdb"))
             out = sync.refrescar_api(s, s.con, log=lambda *_: None,
                                      censo=["1-1-LE26", "2-1-R126", "3-1-R126", "4-1-R126"])
