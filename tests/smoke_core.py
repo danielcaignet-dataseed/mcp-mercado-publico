@@ -28,11 +28,14 @@ store = Store(cfg)
 cuota = Cuota(store)
 print("\n== 1. esquema ==")
 tablas = [r[0] for r in store.rows("SHOW TABLES")[1]]
-check("13 tablas creadas", len(tablas) == 13, f"{len(tablas)}: {sorted(tablas)}")
+TABLAS = {"adjudicacion_item", "consulta_guardada", "cuota_hit", "ingesta_log", "licitacion", "licitacion_item",
+          "oc_excluida", "oferta", "orden_compra", "orden_compra_item", "organismo", "probe_result", "proveedor",
+          "tipo_cambio", "unspsc"}
+check("las 15 tablas", set(tablas) == TABLAS, f"{len(tablas)}: {sorted(tablas)}")
 
 print("\n== 2. scrub ==")
 s = scrub("GET https://api.mercadopublico.cl/x.json?estado=activas&ticket=ABCD-1234-EF "
-          "AGENT_VAULT_TOKEN=av_agt_FIXTURE0000FALSO http://user:pw@h/x")
+          "AGENT_VAULT_TOKEN=av_agt_FIXTURE0000FALSO http://user:pw@h/x")  # gitleaks:allow (clave de ejemplo)
 check("ticket enmascarado", "ABCD-1234-EF" not in s, s)
 check("token enmascarado", "FIXTURE0000FALSO" not in s)
 check("userinfo enmascarado", "user:pw" not in s)
@@ -69,10 +72,20 @@ store.con.execute("""INSERT INTO adjudicacion_item (adjudicacion_id,codigo_licit
 check("filas insertadas", store.one("SELECT count(*) FROM adjudicacion_item")[0] == 2)
 
 print("\n== 4. mp_schema_describe ==")
+# Sin entidad devuelve el indice (nombres de campo fuera, limitaciones completas); el detalle se pide por entidad.
+ENTIDADES = {"licitacion", "licitacion_item", "adjudicacion_item", "oferta", "orden_compra", "orden_compra_item",
+             "organismo", "proveedor", "unspsc"}
 d = T.mp_schema_describe(store)
-lic = d["entidades"]["licitacion"]
-check("8 entidades", len(d["entidades"]) == 8, str(list(d["entidades"])))
+check("las 9 entidades", set(d["entidades"]) == ENTIDADES, str(list(d["entidades"])))
+check("cada una declara grano", all(e["grano"] for e in d["entidades"].values()))
+check("el indice no trae nombres de campo y dice como pedirlos",
+      all("medidas" not in e and "dimensiones" not in e and f"entity='{n}'" in e["detalle"]
+          for n, e in d["entidades"].items()))
+check("el indice conserva las limitaciones", any(c["verificado_por"] != "NO VERIFICADO"
+      for c in d["entidades"]["adjudicacion_item"]["limitaciones"]))
+lic = T.mp_schema_describe(store, "licitacion")["entidades"]["licitacion"]
 check("licitacion declara grano", bool(lic["grano"]))
+check("el detalle trae dimensiones y medidas", bool(lic["dimensiones"]) and bool(lic["medidas"]))
 check("monto_estimado_clp trae limitaciones",
       "limitaciones" in lic["medidas"]["monto_estimado_clp"],
       json.dumps(lic["medidas"]["monto_estimado_clp"]["limitaciones"][0], ensure_ascii=False)[:120])
