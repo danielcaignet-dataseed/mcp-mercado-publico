@@ -56,6 +56,11 @@ class Censo(unittest.TestCase):
         self.assertEqual(ocds.censo([(2026, 12), (2026, 11)], log=lambda *_: None, http=http),
                          ["1-1-LE26", "2-1-R126"])
 
+    def test_la_readjudicacion_no_se_cuenta_como_otra(self):
+        with mock.patch.object(sync.ocds, "censo", lambda meses, log=None: ["1-1-LE26", "1-1-R126"] if meses else []), \
+                mock.patch.dict(sync.os.environ, {}, clear=True):
+            self.assertEqual(sync.censar(date(2026, 12, 20)), (["1-1-LE26"], []))
+
     def test_el_relleno_esta_apagado_salvo_que_se_pida(self):
         with mock.patch.object(sync.ocds, "censo", lambda meses, log=None: [f"{a}-{m}" for a, m in meses]), \
                 mock.patch.dict(sync.os.environ, {}, clear=True):
