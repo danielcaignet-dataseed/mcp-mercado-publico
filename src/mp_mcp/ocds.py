@@ -87,13 +87,34 @@ def _a_detalle(cr: dict, cierre: str | None) -> dict:
     }
 
 
-def _guardar(store, det: dict) -> None:
+def _completar_comprador(store, det: dict) -> str:
+    """OCDS no trae el codigo del organismo. Se copia de las licitaciones de la misma unidad (primer tramo del codigo)
+    que vinieron de ChileCompra, solo si todas apuntan al mismo y el nombre coincide; la comuna, solo si es una.
+    Con cualquier duda queda vacio. Devuelve la cuenta que corresponde sumar."""
+    comprador = det["Comprador"]
+    filas = store.con.execute(
+        "SELECT organismo_codigo, lower(trim(organismo_nombre)), comuna_comprador FROM licitacion "
+        "WHERE codigo LIKE ? AND organismo_codigo IS NOT NULL AND _procedencia <> ?",
+        [det["CodigoExterno"].split("-")[0] + "-%", PROCEDENCIA]).fetchall()
+    codigos = {f[0] for f in filas}
+    if len(codigos) != 1 or (comprador.get("NombreOrganismo") or "").strip().lower() not in {f[1] for f in filas}:
+        return "sin_organismo"
+    comprador["CodigoOrganismo"] = codigos.pop()
+    comunas = {f[2] for f in filas}
+    if len(comunas) == 1:
+        comprador["ComunaUnidad"] = comunas.pop()
+    return "organismo_copiado"
+
+
+def _guardar(store, det: dict) -> str:
     from .cli import _upsert_licitacion
 
+    cuenta = _completar_comprador(store, det)
     _upsert_licitacion(store, det)
     for tabla, clave in (("licitacion", "codigo"), ("licitacion_item", "codigo_licitacion")):
         store.con.execute(f"UPDATE {tabla} SET _procedencia = ? WHERE {clave} = ?",
                           [PROCEDENCIA, det["CodigoExterno"]])
+    return cuenta
 
 
 def respaldar(store, pendientes: dict, log=print, http=None) -> dict:
@@ -102,7 +123,8 @@ def respaldar(store, pendientes: dict, log=print, http=None) -> dict:
     `cubiertas` son las que no faltan en el almacén por estar en OCDS. Una fila que ya vino de la API
     no se pisa con OCDS. Nada de aquí puede tumbar la ingesta.
     """
-    out = {"pendientes": len(pendientes), "pedidas": 0, "escritas": 0, "cubiertas": set(), "cortado": None}
+    out = {"pendientes": len(pendientes), "pedidas": 0, "escritas": 0, "cubiertas": set(), "cortado": None,
+           "organismo_copiado": 0, "sin_organismo": 0}
     if not pendientes:
         return out
     cli = http or httpx.Client(timeout=10.0, headers={"User-Agent": "Mozilla/5.0"})
@@ -131,7 +153,7 @@ def respaldar(store, pendientes: dict, log=print, http=None) -> dict:
                 cr = registros[0]["compiledRelease"] if registros else {}
                 if (cr.get("tender") or {}).get("id") != codigo:
                     continue
-                _guardar(store, _a_detalle(cr, cierre or (previa and previa[1])))
+                out[_guardar(store, _a_detalle(cr, cierre or (previa and previa[1])))] += 1
                 out["escritas"] += 1
                 out["cubiertas"].add(codigo)
             except Exception as exc:                          # noqa: BLE001
