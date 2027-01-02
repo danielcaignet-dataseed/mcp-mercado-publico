@@ -113,7 +113,7 @@ def url_mes(contenedor: str, anio: int, mes: int) -> str:
 
 
 def descargar(url: str, destino: Path, timeout: float = 900.0) -> int:
-    """Descarga en streaming. Levanta si no es 200 o si el cuerpo es sospechoso."""
+    """Descarga en streaming. Levanta si no es 200 o si lo que llego no abre como ZIP."""
     destino.parent.mkdir(parents=True, exist_ok=True)
     tmp = destino.with_suffix(destino.suffix + ".parcial")
     n = 0
@@ -128,13 +128,31 @@ def descargar(url: str, destino: Path, timeout: float = 900.0) -> int:
             for ch in r.iter_bytes(1 << 22):
                 f.write(ch)
                 n += len(ch)
-    if n < 100_000:
+    # Por el contenido y no por el peso: a comienzo de mes un ZIP valido pesa pocos KB.
+    if not zipfile.is_zipfile(tmp):
         tmp.unlink(missing_ok=True)
         raise ErrorBulk(
-            f"{url} devolvio solo {n} bytes. Los ZIP mensuales pesan entre 2 y "
-            f"150 MB; esto es la cascara HTML de su SPA o un error, no datos.")
+            f"{url} devolvio {n} bytes que no abren como ZIP: la cascara HTML de su SPA, "
+            f"un error o una descarga cortada, no datos.")
     tmp.replace(destino)
     return n
+
+
+def tiene_filas(csv_path: Path, columnas: list[str]) -> bool:
+    """Exige las columnas esperadas en la cabecera; False si debajo no hay nada."""
+    with open(csv_path, encoding="utf-8", newline="") as f:
+        cabecera = next(csv.reader([f.readline()], delimiter=";"), [])
+        faltan = [c for c in columnas if c not in cabecera]
+        if faltan:
+            raise ErrorBulk(f"{csv_path.name}: la cabecera no trae {faltan[:8]}")
+        return any(linea.strip() for linea in f)
+
+
+def _exigir_que_no_encoja(con, tabla: str, proc: str, filas: int) -> None:
+    """Un archivo valido pero corto borraria lo cargado del mes: antes de borrar, se compara."""
+    antes = con.execute(f"SELECT count(*) FROM {tabla} WHERE _procedencia = ?", [proc]).fetchone()[0]
+    if filas < antes // 2:
+        raise ErrorBulk(f"{proc}: el archivo trae {filas} filas y hay {antes} cargadas; no se reemplaza el mes")
 
 
 def transcodificar(zip_path: Path, csv_path: Path) -> tuple[str, int]:
@@ -360,6 +378,7 @@ def cargar_oc(con, csv_path: Path, periodo: str) -> dict:
     """Llena orden_compra, orden_compra_item, proveedor y organismo."""
     filas = _leer_csv(con, csv_path)
     _exigir_columnas(con, "cruda", COLS_OC, f"oc-da {periodo}")
+    _exigir_que_no_encoja(con, "orden_compra_item", f"bulk-oc:{periodo}", filas)
     ts = datetime.now(timezone.utc)
 
     # TRANSACCION: si el INSERT falla, el DELETE se revierte. Sin esto, el
@@ -479,6 +498,7 @@ def cargar_lic(con, csv_path: Path, periodo: str) -> dict:
         print(f"lic-da {periodo}: {recuperadas} registros recuperados de los anteriores", flush=True)
     ts = datetime.now(timezone.utc)
     proc = f"bulk-lic:{periodo}"
+    _exigir_que_no_encoja(con, "oferta", proc, filas - apartadas + recuperadas)
 
     # Mismo riesgo que en cargar_oc: el DELETE sin transaccion borra y deja el
     # hueco si el INSERT falla.
