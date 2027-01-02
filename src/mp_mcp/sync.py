@@ -97,13 +97,21 @@ def sincronizar_bulk(con, tmp: Path, meses: list[tuple[int, int]],
     for a, m in meses:
         per = _periodo(a, m)
         res["meses"][per] = {}
-        for contenedor, cargador in ((bulk.CONTENEDOR_LIC, bulk.cargar_lic),
-                                     (bulk.CONTENEDOR_OC, bulk.cargar_oc)):
+        for contenedor, cargador, columnas in ((bulk.CONTENEDOR_LIC, bulk.cargar_lic, bulk.COLS_LIC),
+                                               (bulk.CONTENEDOR_OC, bulk.cargar_oc, bulk.COLS_OC)):
             zp = tmp / f"{contenedor}-{per}.zip"
             cp = tmp / f"{contenedor}-{per}.csv"
             try:
                 n = bulk.descargar(bulk.url_mes(contenedor, a, m), zp)
                 bulk.transcodificar(zp, cp)
+                if not bulk.tiene_filas(cp, columnas):
+                    hoy = date.today()
+                    if (a, m) != (hoy.year, hoy.month):
+                        raise bulk.ErrorBulk("trae solo la cabecera y el mes ya cerro")
+                    # El mes en curso nace asi: ni error ni omision, y lo cargado no se toca.
+                    res["meses"][per][contenedor] = {"sin_datos": True, "zip_bytes": n}
+                    log("  %s %s: sin datos todavia (solo la cabecera)" % (contenedor, per))
+                    continue
                 r = cargador(con, cp, per)
                 r["zip_bytes"] = n
                 res["meses"][per][contenedor] = r
